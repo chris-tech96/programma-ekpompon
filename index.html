@@ -1197,6 +1197,16 @@ table.episodes tr:hover td{
         <p class="hint" id="google-auth-status" style="margin:10px 0 0;"></p>
 
         <div style="margin-top:16px;padding-top:14px;border-top:1px solid var(--border-soft);">
+          <label>Αντίγραφο ασφαλείας (πρόγραμμα + ρυθμίσεις)</label>
+          <p class="hint" style="margin:4px 0 8px;">Το πρόγραμμα αποθηκεύεται μόνο σε αυτόν τον browser. Κατέβασε αντίγραφο κάθε τόσο, ώστε να μπορείς να το επαναφέρεις αν χαθεί.</p>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button class="btn secondary small" id="backup-export-btn">Λήψη αντιγράφου</button>
+            <button class="btn secondary small" id="backup-import-btn">Επαναφορά από αντίγραφο</button>
+            <input type="file" id="backup-import-file" accept=".json,application/json" style="display:none;">
+          </div>
+        </div>
+
+        <div style="margin-top:16px;padding-top:14px;border-top:1px solid var(--border-soft);">
           <label>Ποιος έχει πρόσβαση σε αυτή την εφαρμογή</label>
           <div id="allowed-emails-list" style="display:flex;flex-wrap:wrap;gap:8px;margin:8px 0 12px;"></div>
           <div class="row">
@@ -1569,6 +1579,9 @@ const DAYS_SHORT = [
 ];
 
 const STORAGE_KEY = 'schedule-app-state-v2';
+// Public OAuth Client ID (not a secret) so it never has to be typed again,
+// even on a fresh browser / after browser data was cleared.
+const DEFAULT_OAUTH_CLIENT_ID = '26862022875-6oebh24mgnat5k7dq67p8v9d9hd95vk3.apps.googleusercontent.com';
 
 let state = {
   spreadsheet:null,
@@ -1724,10 +1737,81 @@ async function saveState(){
 
   }
 
+  const serialized = JSON.stringify(state);
+
   await storageSet(
     STORAGE_KEY,
-    JSON.stringify(state)
+    serialized
   );
+
+  rollBackup(serialized);
+
+}
+
+// Keeps up to 5 rolling copies (at most one per 10 minutes) in separate keys,
+// so a logic bug can never destroy the only copy of the template.
+let lastBackupAt = 0;
+
+function rollBackup(serialized){
+
+  try{
+
+    const hasContent = DAYS.some(d => (state.weekly[d]||[]).length) ||
+                       Object.keys(state.monthly||{}).length;
+    if(!hasContent) return;
+
+    const now = Date.now();
+    if(now - lastBackupAt < 10*60*1000) return;
+    lastBackupAt = now;
+
+    for(let i=4;i>=1;i--){
+      const v = localStorage.getItem(STORAGE_KEY+'-bak'+i);
+      if(v !== null) localStorage.setItem(STORAGE_KEY+'-bak'+(i+1), v);
+    }
+    localStorage.setItem(STORAGE_KEY+'-bak1', serialized);
+
+  }catch(e){}
+
+}
+
+function exportBackupFile(){
+
+  const blob = new Blob([JSON.stringify(state)], {type:'application/json'});
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  const d = new Date();
+  a.download = 'programma-backup-' + d.getFullYear() + '-' +
+    String(d.getMonth()+1).padStart(2,'0') + '-' + String(d.getDate()).padStart(2,'0') + '.json';
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(()=>{ URL.revokeObjectURL(a.href); a.remove(); }, 500);
+
+}
+
+async function importBackupFile(file){
+
+  try{
+    const loaded = JSON.parse(await file.text());
+    if(!loaded || typeof loaded !== 'object' || !loaded.weekly) throw new Error('bad');
+    if(!confirm('Θα αντικατασταθεί το τρέχον πρόγραμμα με το αντίγραφο. Συνέχεια;')) return;
+    state = Object.assign(state, loaded);
+    DAYS.forEach(day => { if(!state.weekly[day]) state.weekly[day] = []; });
+    lastBackupAt = 0;
+    if(state.spreadsheet){
+      document.getElementById('ss-url').value = state.spreadsheet.url || '';
+      document.getElementById('ss-key').value = state.spreadsheet.apiKey || '';
+      document.getElementById('oauth-client-id').value = state.spreadsheet.oauthClientId || DEFAULT_OAUTH_CLIENT_ID;
+      renderTabChips();
+    }
+    await saveState();
+    render();
+    alert('Η επαναφορά ολοκληρώθηκε. Φορτώνονται οι εκπομπές από το Google Sheet...');
+    for(const show of state.shows.filter(s => s.source === 'auto')){
+      await fetchShow(show);
+    }
+  }catch(e){
+    alert('Το αρχείο δεν είναι έγκυρο αντίγραφο.');
+  }
 
 }
 
@@ -1833,7 +1917,7 @@ async function loadState(){
       state.spreadsheet.apiKey || '';
 
     document.getElementById('oauth-client-id').value =
-      state.spreadsheet.oauthClientId || '';
+      state.spreadsheet.oauthClientId || DEFAULT_OAUTH_CLIENT_ID;
 
   }
 
@@ -2192,6 +2276,48 @@ function columnLetterToNumber(letter){
   }
 
   return num;
+
+}
+
+// Finds the duration column (the one holding most H:MM:SS / M:SS values) and
+// the first date column to the right of it (cells like 15/7 or 15/7/25).
+function detectLayoutFromData(rows, titleIdx){
+
+  const dur = {}, dat = {};
+
+  rows.forEach(r => {
+
+    if(r.some(cell => isPathLike((cell||'').trim()))) return;
+
+    r.forEach((cell,i) => {
+
+      const s = String(cell||'').trim();
+      if(!s) return;
+
+      if(i !== titleIdx && /:/.test(s) && parseDuration(s) !== null)
+        dur[i] = (dur[i]||0) + 1;
+
+      if(parseLooseDate(s))
+        dat[i] = (dat[i]||0) + 1;
+
+    });
+
+  });
+
+  let durCol = null, best = 0;
+
+  Object.keys(dur).map(Number).sort((a,b)=>a-b).forEach(i => {
+    if(dur[i] > best){ best = dur[i]; durCol = i; }
+  });
+
+  let dateStartCol = null;
+
+  if(durCol !== null){
+    const cols = Object.keys(dat).map(Number).filter(i => i > durCol).sort((a,b)=>a-b);
+    if(cols.length) dateStartCol = cols[0];
+  }
+
+  return { durCol, dateStartCol };
 
 }
 
@@ -2603,6 +2729,58 @@ function jsonpFetch(
 
 }
 
+// Google's gviz endpoint SILENTLY falls back to the FIRST tab of the file when
+// the requested tab name doesn't match exactly (typo, trailing space, renamed
+// tab...). To avoid reading the wrong tab we look up the real tab list
+// (title -> gid) and fetch by gid; if no tab matches we fail loudly instead.
+let sheetTabMapCache = { id:null, map:null };
+
+async function getSheetTabMap(force){
+
+  const id = state.spreadsheet.id;
+
+  if(!force && sheetTabMapCache.id === id && sheetTabMapCache.map)
+    return sheetTabMapCache.map;
+
+  const key = state.spreadsheet.apiKey;
+
+  let url = `https://sheets.googleapis.com/v4/spreadsheets/${id}?fields=sheets.properties(sheetId,title)`;
+  const opts = {};
+
+  if(googleAccessToken){
+    opts.headers = { Authorization: 'Bearer ' + googleAccessToken };
+  }else if(key){
+    url += '&key=' + encodeURIComponent(key);
+  }else{
+    return null; // no way to verify tab names
+  }
+
+  try{
+    const res = await fetch(url, opts);
+    if(!res.ok) return null;
+    const data = await res.json();
+    const map = {};
+    (data.sheets||[]).forEach(s => { map[s.properties.title] = s.properties.sheetId; });
+    sheetTabMapCache = { id, map };
+    return map;
+  }catch(e){
+    return null;
+  }
+
+}
+
+function findTabGid(map, name){
+
+  if(Object.prototype.hasOwnProperty.call(map, name)) return map[name];
+
+  const norm = s => String(s).trim().toLowerCase();
+  const target = norm(name);
+  const hit = Object.keys(map).find(t => norm(t) === target);
+
+  return hit !== undefined ? map[hit] : undefined;
+
+}
+
 async function fetchAutoShowRows(show){
 
   const cbName =
@@ -2611,8 +2789,36 @@ async function fetchAutoShowRows(show){
       .toString(36)
       .slice(2);
 
+  let tabParam = 'sheet=' + encodeURIComponent(show.name);
+
+  let tabMap = await getSheetTabMap(false);
+
+  if(tabMap){
+
+    let gid = findTabGid(tabMap, show.name);
+
+    if(gid === undefined){
+      tabMap = await getSheetTabMap(true); // maybe the tab was just added
+      if(tabMap) gid = findTabGid(tabMap, show.name);
+    }
+
+    if(tabMap){
+
+      if(gid === undefined){
+        throw new Error(
+          'Δεν υπάρχει καρτέλα με όνομα "' + show.name + '" στο spreadsheet. ' +
+          'Έλεγξε ότι το όνομα της εκπομπής είναι ίδιο με το όνομα της καρτέλας (κενά, τόνοι, κεφαλαία).'
+        );
+      }
+
+      tabParam = 'gid=' + gid;
+
+    }
+
+  }
+
   const url =
-    `https://docs.google.com/spreadsheets/d/${state.spreadsheet.id}/gviz/tq?tqx=out:json;responseHandler:${cbName}&sheet=${encodeURIComponent(show.name)}&range=A1:Z5000&headers=0`;
+    `https://docs.google.com/spreadsheets/d/${state.spreadsheet.id}/gviz/tq?tqx=out:json;responseHandler:${cbName}&${tabParam}&range=A1:Z5000&headers=0`;
 
   const response =
     await jsonpFetch(
@@ -2710,6 +2916,32 @@ async function fetchAutoShowRows(show){
 
 }
 
+// Slots restored from an export only know their duration to the minute.
+// When the show's sheet is loaded, snap each slot's duration to the exact
+// duration of its episode (only if they differ by less than 90 seconds).
+function reconcileSlotDurations(show){
+
+  if(!show.episodes || !show.episodes.length) return;
+
+  const byTitle = {};
+  show.episodes.forEach(e => { if(e.duration != null) byTitle[(e.title||'').trim()] = e.duration; });
+
+  const fix = arr => (arr||[]).forEach(s => {
+    if(s.showId !== show.id) return;
+    const d = byTitle[(s.episodeTitle||'').trim()];
+    if(d != null && d !== s.duration && Math.abs(d - (s.duration||0)) < 90){
+      s.duration = d;
+    }
+  });
+
+  DAYS.forEach(day => fix(state.weekly[day]));
+
+  Object.values(state.monthly||{}).forEach(m => {
+    Object.values((m && m.overrides) || {}).forEach(fix);
+  });
+
+}
+
 /* ================= FETCH SHOW ================= */
 
 let fetchSeq = {};
@@ -2781,7 +3013,11 @@ async function fetchShow(show){
 
     show.rawRows = rows;
 
+    // Every tab in the registry has its own layout (duration in B or C, dates
+    // starting in C or D...). Unless the user set the columns by hand, detect
+    // them from the actual data on every load.
     if(
+      !show.colsManual ||
       show.titleCol === undefined ||
       show.durCol === undefined
     ){
@@ -2789,26 +3025,26 @@ async function fetchShow(show){
       const det =
         detectColumns(rows[0]);
 
+      const lay =
+        detectLayoutFromData(rows, det.titleIdx);
+
       show.titleCol =
         det.titleIdx;
 
       show.durCol =
-        det.durIdx;
+        lay.durCol !== null ? lay.durCol : det.durIdx;
+
+      show.dateStartCol =
+        lay.dateStartCol !== null ? lay.dateStartCol : show.durCol + 1;
 
       show.hasHeader =
-        det.hasHeader;
-
-      if(
-        show.dateStartCol === undefined
-      ){
-
-        show.dateStartCol = 3;
-
-      }
+        det.hasHeader && parseDuration(rows[0][show.durCol]) === null;
 
     }
 
     computeEpisodes(show);
+
+    reconcileSlotDurations(show);
 
     show.status = 'ok';
 
@@ -2933,7 +3169,7 @@ async function runAccessGate(){
   const clientIdField = document.getElementById('gate-clientid-field');
   const clientIdInput = document.getElementById('gate-client-id');
 
-  const savedClientId = (state.spreadsheet && state.spreadsheet.oauthClientId) || '';
+  const savedClientId = (state.spreadsheet && state.spreadsheet.oauthClientId) || DEFAULT_OAUTH_CLIENT_ID;
   if(savedClientId){
     clientIdInput.value = savedClientId;
   } else {
@@ -6396,6 +6632,8 @@ document.addEventListener(
         show.hasHeader =
           hasHeader;
 
+        show.colsManual = true;
+
         computeEpisodes(show);
 
         saveState();
@@ -8816,6 +9054,17 @@ function startBackgroundSync(){
 
 })();
 
+
+document.addEventListener('click', e => {
+  if(e.target.id === 'backup-export-btn') exportBackupFile();
+  if(e.target.id === 'backup-import-btn') document.getElementById('backup-import-file').click();
+});
+document.addEventListener('change', e => {
+  if(e.target.id === 'backup-import-file' && e.target.files[0]){
+    importBackupFile(e.target.files[0]);
+    e.target.value = '';
+  }
+});
 </script>
 
 </body>
