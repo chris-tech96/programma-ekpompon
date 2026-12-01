@@ -1202,8 +1202,10 @@ table.episodes tr:hover td{
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
             <button class="btn secondary small" id="backup-export-btn">Λήψη αντιγράφου</button>
             <button class="btn secondary small" id="backup-import-btn">Επαναφορά από αντίγραφο</button>
+            <button class="btn secondary small" id="backup-safe-btn">Επαναφορά πριν τον τελευταίο καθαρισμό</button>
             <input type="file" id="backup-import-file" accept=".json,application/json" style="display:none;">
           </div>
+          <p class="hint" id="cloud-sync-status" style="margin:8px 0 0;"></p>
         </div>
 
         <div style="margin-top:16px;padding-top:14px;border-top:1px solid var(--border-soft);">
@@ -1581,6 +1583,10 @@ const DAYS_SHORT = [
 const STORAGE_KEY = 'schedule-app-state-v2';
 // Public OAuth Client ID (not a secret) so it never has to be typed again,
 // even on a fresh browser / after browser data was cleared.
+// The registry spreadsheet. Needed to find the cloud copy of the program even
+// when the browser has lost everything it stored locally.
+const DEFAULT_SPREADSHEET_ID = '1dZuitGviKG7Tyr6V5KPq6YjswcqLdvPqJk2jc49EB8E';
+const CLOUD_STATE_TAB = '_PROGRAMMA_STATE';
 const DEFAULT_OAUTH_CLIENT_ID = '26862022875-6oebh24mgnat5k7dq67p8v9d9hd95vk3.apps.googleusercontent.com';
 
 let state = {
@@ -1737,6 +1743,12 @@ async function saveState(){
 
   }
 
+  // Another window/tab (e.g. an old one left open) may have saved a newer
+  // program since we loaded. Never overwrite it with our older copy: adopt it.
+  if(await adoptNewerStoredState()) return;
+
+  state._savedAt = Date.now();
+
   const serialized = JSON.stringify(state);
 
   await storageSet(
@@ -1744,7 +1756,206 @@ async function saveState(){
     serialized
   );
 
+  localStorage.setItem(STORAGE_KEY + '-stamp', String(state._savedAt));
+  myStamp = state._savedAt;
+
   rollBackup(serialized);
+
+  scheduleCloudPush();
+
+}
+
+/* ================= MULTI-TAB PROTECTION ================= */
+
+let myStamp = 0;
+
+async function adoptNewerStoredState(){
+
+  try{
+
+    const stamp = Number(localStorage.getItem(STORAGE_KEY + '-stamp') || 0);
+    if(!stamp || stamp <= myStamp) return false;
+
+    const res = await storageGet(STORAGE_KEY);
+    if(!res || !res.value) { myStamp = stamp; return false; }
+
+    const stored = JSON.parse(res.value);
+    if(!stored || !stored.weekly) { myStamp = stamp; return false; }
+
+    // keep what this window has that the other one doesn't need to (shows are re-fetched)
+    state.weekly = stored.weekly;
+    state.monthly = stored.monthly || {};
+    DAYS.forEach(d => { if(!state.weekly[d]) state.weekly[d] = []; });
+    state._savedAt = stored._savedAt || stamp;
+    myStamp = stamp;
+
+    render();
+    return true;
+
+  }catch(e){
+    return false;
+  }
+
+}
+
+window.addEventListener('storage', e => {
+  if(e.key === STORAGE_KEY + '-stamp') adoptNewerStoredState();
+});
+
+/* ================= CLOUD COPY (Google Sheet tab) ================= */
+// The whole program is mirrored into a hidden tab of the registry sheet, so a
+// browser wipe can never destroy it: on sign-in the newest copy wins.
+
+let cloudPushTimer = null;
+let cloudTabReady = false;
+
+function stateHasContent(){
+  return DAYS.some(d => (state.weekly[d]||[]).length) ||
+         Object.values(state.monthly||{}).some(m => m && Object.keys(m.overrides||{}).length);
+}
+
+function setCloudStatus(msg){
+  const el = document.getElementById('cloud-sync-status');
+  if(el) el.textContent = msg;
+}
+
+function cloudSpreadsheetId(){
+  return (state.spreadsheet && state.spreadsheet.id) || DEFAULT_SPREADSHEET_ID;
+}
+
+function scheduleCloudPush(){
+  if(!googleAccessToken) return;
+  clearTimeout(cloudPushTimer);
+  cloudPushTimer = setTimeout(pushStateToCloud, 2500);
+}
+
+async function ensureCloudTab(id){
+
+  if(cloudTabReady) return true;
+
+  const res = await fetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${id}?fields=sheets.properties.title`,
+    { headers:{ Authorization:'Bearer ' + googleAccessToken } }
+  );
+  if(!res.ok) throw new Error('HTTP ' + res.status);
+
+  const data = await res.json();
+  const exists = (data.sheets||[]).some(s => s.properties.title === CLOUD_STATE_TAB);
+
+  if(!exists){
+    const add = await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${id}:batchUpdate`,
+      {
+        method:'POST',
+        headers:{ Authorization:'Bearer ' + googleAccessToken, 'Content-Type':'application/json' },
+        body: JSON.stringify({ requests:[{ addSheet:{ properties:{ title: CLOUD_STATE_TAB, hidden:true } } }] })
+      }
+    );
+    if(!add.ok) throw new Error('HTTP ' + add.status);
+  }
+
+  cloudTabReady = true;
+  return true;
+
+}
+
+async function pushStateToCloud(){
+
+  if(!googleAccessToken) return;
+  if(!stateHasContent()) return; // never overwrite the cloud copy with an empty program
+
+  try{
+
+    const id = cloudSpreadsheetId();
+    await ensureCloudTab(id);
+
+    const copy = JSON.stringify(state, (k,v) => (k === 'episodes' || k === 'rawRows') ? undefined : v);
+
+    const chunks = [];
+    for(let i=0; i<copy.length; i+=40000) chunks.push([copy.slice(i, i+40000)]);
+
+    const tab = encodeURIComponent("'" + CLOUD_STATE_TAB + "'");
+    const auth = { Authorization:'Bearer ' + googleAccessToken, 'Content-Type':'application/json' };
+
+    const put = await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${id}/values/${tab}!A1:A${chunks.length}?valueInputOption=RAW`,
+      { method:'PUT', headers:auth, body: JSON.stringify({ values: chunks }) }
+    );
+    if(!put.ok) throw new Error('HTTP ' + put.status);
+
+    await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${id}/values/${tab}!A${chunks.length+1}:A500:clear`,
+      { method:'POST', headers:auth, body:'{}' }
+    );
+
+    setCloudStatus('Αποθηκεύτηκε και στο Google Sheet στις ' + new Date().toLocaleTimeString('el-GR') + '.');
+
+  }catch(e){
+    setCloudStatus('Δεν αποθηκεύτηκε στο Google Sheet: ' + e.message);
+  }
+
+}
+
+// Called right after a successful sign-in. Adopts the cloud copy when it is
+// newer than the local one (or when this browser has nothing).
+async function syncStateFromCloud(){
+
+  try{
+
+    const id = cloudSpreadsheetId();
+    const tab = encodeURIComponent("'" + CLOUD_STATE_TAB + "'");
+
+    const res = await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${id}/values/${tab}!A1:A500`,
+      { headers:{ Authorization:'Bearer ' + googleAccessToken } }
+    );
+
+    if(!res.ok){
+      // no cloud tab yet: create it from the local program, if there is one
+      if(stateHasContent()) scheduleCloudPush();
+      return;
+    }
+
+    const data = await res.json();
+    const text = (data.values||[]).map(r => r[0]||'').join('');
+
+    if(!text){
+      if(stateHasContent()) scheduleCloudPush();
+      return;
+    }
+
+    const remote = JSON.parse(text);
+    if(!remote || !remote.weekly) return;
+
+    const localEmpty = !stateHasContent();
+    const remoteNewer = (remote._savedAt||0) > (state._savedAt||0);
+
+    if(localEmpty || remoteNewer){
+
+      state = remote;
+      DAYS.forEach(d => { if(!state.weekly[d]) state.weekly[d] = []; });
+      if(!state.monthly) state.monthly = {};
+      (state.shows||[]).forEach(s => { s.episodes = s.episodes || []; s.status = 'idle'; });
+
+      cloudTabReady = true;
+      await storageSet(STORAGE_KEY, JSON.stringify(state));
+
+      if(state.spreadsheet){
+        const u = document.getElementById('ss-url'), k = document.getElementById('ss-key'), o = document.getElementById('oauth-client-id');
+        if(u) u.value = state.spreadsheet.url || '';
+        if(k) k.value = state.spreadsheet.apiKey || '';
+        if(o) o.value = state.spreadsheet.oauthClientId || DEFAULT_OAUTH_CLIENT_ID;
+        renderTabChips();
+      }
+      setCloudStatus('Το πρόγραμμα φορτώθηκε από το Google Sheet.');
+
+    }else{
+      scheduleCloudPush();
+    }
+
+  }catch(e){
+    setCloudStatus('Δεν διαβάστηκε το αντίγραφο από το Google Sheet: ' + e.message);
+  }
 
 }
 
@@ -1756,9 +1967,7 @@ function rollBackup(serialized){
 
   try{
 
-    const hasContent = DAYS.some(d => (state.weekly[d]||[]).length) ||
-                       Object.keys(state.monthly||{}).length;
-    if(!hasContent) return;
+    if(!stateHasContent()) return;
 
     const now = Date.now();
     if(now - lastBackupAt < 10*60*1000) return;
@@ -1772,6 +1981,36 @@ function rollBackup(serialized){
 
   }catch(e){}
 
+}
+
+// Taken right before destructive actions (clear week, restore). Kept in
+// separate keys that the regular rolling backups never overwrite.
+function saveSafetyBackup(){
+  try{
+    if(!stateHasContent()) return;
+    const cur = JSON.stringify(state, (k,v) => (k === 'episodes' || k === 'rawRows') ? undefined : v);
+    for(let i=2;i>=1;i--){
+      const v = localStorage.getItem(STORAGE_KEY+'-safe'+i);
+      if(v !== null) localStorage.setItem(STORAGE_KEY+'-safe'+(i+1), v);
+    }
+    localStorage.setItem(STORAGE_KEY+'-safe1', cur);
+  }catch(e){}
+}
+
+async function restoreSafetyBackup(){
+  const v = localStorage.getItem(STORAGE_KEY+'-safe1');
+  if(!v){ alert('Δεν υπάρχει αποθηκευμένο αντίγραφο ασφαλείας.'); return; }
+  try{
+    const loaded = JSON.parse(v);
+    if(!confirm('Θα επαναφερθεί το πρόγραμμα όπως ήταν πριν τον τελευταίο καθαρισμό. Συνέχεια;')) return;
+    state.weekly = loaded.weekly;
+    state.monthly = loaded.monthly || {};
+    DAYS.forEach(day => { if(!state.weekly[day]) state.weekly[day] = []; });
+    await saveState();
+    render();
+  }catch(e){
+    alert('Το αντίγραφο δεν διαβάστηκε.');
+  }
 }
 
 function exportBackupFile(){
@@ -1896,6 +2135,8 @@ async function loadState(){
   // same time (e.g. 00:00 / 00:30 shown twice) in the weekly template or in
   // a day override. Keep only the LAST slot for each time, everywhere.
   dedupeAllSlotsByTime();
+
+  myStamp = Number(localStorage.getItem(STORAGE_KEY + '-stamp') || 0);
 
   const now = new Date();
 
@@ -3219,9 +3460,13 @@ async function runAccessGate(){
         if(email && isEmailAllowed(email)){
 
           currentUserEmail = email;
+          await syncStateFromCloud();
           gate.classList.add('hidden');
           appRoot.classList.remove('hidden');
           render();
+          for(const show of state.shows.filter(s => s.source === 'auto' && s.status !== 'ok')){
+            fetchShow(show);
+          }
           startBackgroundSync();
 
           if(document.fonts && document.fonts.ready){
@@ -7828,6 +8073,8 @@ document.addEventListener(
         )
       ){
 
+        saveSafetyBackup();
+
         DAYS.forEach(
           day =>
             state.weekly[day] = []
@@ -9048,6 +9295,9 @@ function startBackgroundSync(){
 
 (async function init(){
 
+  // Ask the browser not to evict this site's storage under disk pressure.
+  try{ if(navigator.storage && navigator.storage.persist) navigator.storage.persist(); }catch(e){}
+
   await loadState();
 
   await runAccessGate();
@@ -9057,6 +9307,7 @@ function startBackgroundSync(){
 
 document.addEventListener('click', e => {
   if(e.target.id === 'backup-export-btn') exportBackupFile();
+  if(e.target.id === 'backup-safe-btn') restoreSafetyBackup();
   if(e.target.id === 'backup-import-btn') document.getElementById('backup-import-file').click();
 });
 document.addEventListener('change', e => {
