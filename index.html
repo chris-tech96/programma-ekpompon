@@ -2036,6 +2036,7 @@ async function importBackupFile(file){
     state = Object.assign(state, loaded);
     DAYS.forEach(day => { if(!state.weekly[day]) state.weekly[day] = []; });
     lastBackupAt = 0;
+    try{ myStamp = Number(localStorage.getItem(STORAGE_KEY + '-stamp') || 0); }catch(_){}
     if(state.spreadsheet){
       document.getElementById('ss-url').value = state.spreadsheet.url || '';
       document.getElementById('ss-key').value = state.spreadsheet.apiKey || '';
@@ -3512,7 +3513,7 @@ function formatDateForSheet(dateObjOrISO){
 
 async function writeBackPlayDate(slot, dateISO){
 
-  if(!googleAccessToken) return { ok:false, reason:'no-auth' };
+  if(!googleAccessToken) return { ok:false, reason:'Δεν είσαι συνδεδεμένος με Google — κάνε ανανέωση της σελίδας και πάτα Σύνδεση με Google' };
   if(!state.spreadsheet || !state.spreadsheet.id) return { ok:false, reason:'no-spreadsheet' };
 
   const show = state.shows.find(s => s.id === slot.showId);
@@ -6485,7 +6486,7 @@ async function pasteMultiClipboardToDay(isWeek, dayOrDate){
 
     for(const s of createdSlots){
       const result = await writeBackPlayDate(s, writeDate);
-      if(!result.ok && !['no-auth','not-auto-show','no-row'].includes(result.reason)){
+      if(!result.ok && !['not-auto-show','no-row'].includes(result.reason)){
         alert('Δεν έγινε εγγραφή πίσω στο sheet για "' + s.episodeTitle + '": ' + result.reason);
       }
     }
@@ -7181,7 +7182,7 @@ document.addEventListener(
 
           if(result.ok){
             renderShows();
-          } else if(!['no-auth','not-auto-show','no-row'].includes(result.reason)){
+          } else if(!['not-auto-show','no-row'].includes(result.reason)){
             alert('Δεν έγινε εγγραφή πίσω στο sheet: ' + result.reason);
           }
 
@@ -7265,7 +7266,7 @@ document.addEventListener(
 
           if(result.ok){
             renderShows();
-          } else if(!['no-auth','not-auto-show','no-row'].includes(result.reason)){
+          } else if(!['not-auto-show','no-row'].includes(result.reason)){
             alert('Δεν έγινε εγγραφή πίσω στο sheet: ' + result.reason);
           }
 
@@ -7662,7 +7663,7 @@ document.addEventListener(
 
         if(result.ok){
           renderShows();
-        } else if(!['no-auth','not-auto-show','no-row'].includes(result.reason)){
+        } else if(!['not-auto-show','no-row'].includes(result.reason)){
           alert('Δεν έγινε εγγραφή πίσω στο sheet: ' + result.reason);
         }
 
@@ -8468,7 +8469,7 @@ document.addEventListener('drop', async e => {
 
     if(result.ok){
       renderShows();
-    } else if(!['no-auth','not-auto-show','no-row'].includes(result.reason)){
+    } else if(!['not-auto-show','no-row'].includes(result.reason)){
       alert('Δεν έγινε εγγραφή πίσω στο sheet: ' + result.reason);
     }
 
